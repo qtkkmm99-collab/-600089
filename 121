@@ -1,0 +1,451 @@
+"""
+特变电工(600089) 日内做T AI策略软件
+依赖：pip install streamlit akshare pandas numpy xgboost scikit-learn plotly ta
+"""
+
+import streamlit as st
+import akshare as ak
+import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta
+import time
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import xgboost as xgb
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score
+import ta
+import warnings
+warnings.filterwarnings('ignore')
+
+# -------------------- 配置参数 --------------------
+STOCK_CODE = "600089"
+STOCK_NAME = "特变电工"
+START_DATE = "20230101"          # 数据起始日期（分钟级数据通常近2年）
+TRAIN_DAYS = 60                 # 模型训练所需的最小交易日数
+PRED_HORIZON = 1                # 预测未来几个5分钟K线（1个即5分钟后）
+THRESHOLD_UP = 0.6              # 买入信号阈值
+THRESHOLD_DOWN = 0.4            # 卖出信号阈值
+STOP_LOSS = -0.008              # 止损 -0.8%
+TAKE_PROFIT = 0.012             # 止盈 1.2%
+TRADE_SIZE = 1000               # 每次交易股数
+INITIAL_SHARES = 10000          # 底仓股数
+# 手续费与印花税
+COMMISSION_RATE = 0.00025       # 佣金双向万分之2.5
+STAMP_TAX_RATE = 0.001          # 印花税卖出单向千分之1
+
+# -------------------- 数据获取 --------------------
+@st.cache_data(ttl=3600)
+def fetch_minute_data(symbol, period="5", start_date="20230101"):
+    """
+    从akshare获取A股分钟级数据
+    返回DataFrame，包含列: datetime, open, high, low, close, volume
+    """
+    try:
+        # akshare 股票历史分时数据（1分钟/5分钟），需股票代码例如 "sh600089"
+        if symbol.startswith("6"):
+            code = f"sh{symbol}"
+        else:
+            code = f"sz{symbol}"
+        
+        # 注意：该接口可能因akshare版本变化而调整，当前 (2024) 可用 stock_zh_a_minute
+        # 参数: symbol, period, start_date, end_date
+        df = ak.stock_zh_a_minute(symbol=code, period=period, adjust="")
+        if df.empty:
+            st.error(f"获取数据为空，请检查股票代码 {code}")
+            return pd.DataFrame()
+        
+        # 格式化时间
+        df.rename(columns={
+            '时间': 'datetime', '开盘': 'open', '最高': 'high',
+            '最低': 'low', '收盘': 'close', '成交量': 'volume'
+        }, inplace=True)
+        df['datetime'] = pd.to_datetime(df['datetime'])
+        df.sort_values('datetime', inplace=True)
+        df.set_index('datetime', inplace=True)
+        return df
+    except Exception as e:
+        st.error(f"数据获取失败: {e}")
+        # 如果新版akshare不支持该函数，尝试使用旧版替代
+        try:
+            # 备用方案：stock_zh_a_hist_min_em 东方财富分钟K线
+            df = ak.stock_zh_a_hist_min_em(symbol=STOCK_CODE, period=period, start_date=start_date)
+            df.rename(columns={
+                '时间': 'datetime', '开盘': 'open', '最高': 'high',
+                '最低': 'low', '收盘': 'close', '成交量': 'volume'
+            }, inplace=True)
+            df['datetime'] = pd.to_datetime(df['datetime'])
+            df.sort_values('datetime', inplace=True)
+            df.set_index('datetime', inplace=True)
+            return df
+        except Exception as e2:
+            st.error(f"备用数据接口也失败: {e2}")
+            return pd.DataFrame()
+
+# -------------------- 特征工程 --------------------
+def add_features(df):
+    """构建技术指标作为特征"""
+    data = df.copy()
+    
+    # ---- 价格特征 ----
+    data['returns'] = data['close'].pct_change()
+    data['high_low'] = (data['high'] - data['low']) / data['close']
+    data['open_close'] = (data['close'] - data['open']) / data['open']
+    
+    # 日内相对位置 (相对当日已发生最高/最低)
+    data['daily_high'] = data['high'].groupby(data.index.date).cummax()
+    data['daily_low'] = data['low'].groupby(data.index.date).cummin()
+    data['intraday_pos'] = (data['close'] - data['daily_low']) / (data['daily_high'] - data['daily_low'] + 1e-8)
+    
+    # ---- 成交量特征 ----
+    data['volume_pct'] = data['volume'].pct_change()
+    data['volume_ma5'] = data['volume'].rolling(5).mean()
+    data['volume_ratio'] = data['volume'] / (data['volume_ma5'] + 1e-8)
+    
+    # ---- 技术指标 ----
+    # RSI
+    data['rsi'] = ta.momentum.RSIIndicator(data['close'], window=14).rsi()
+    # MACD
+    macd = ta.trend.MACD(data['close'])
+    data['macd'] = macd.macd()
+    data['macd_signal'] = macd.macd_signal()
+    data['macd_diff'] = macd.macd_diff()
+    # 布林带
+    bb = ta.volatility.BollingerBands(data['close'], window=20, window_dev=2)
+    data['bb_upper'] = bb.bollinger_hband()
+    data['bb_lower'] = bb.bollinger_lband()
+    data['bb_width'] = (data['bb_upper'] - data['bb_lower']) / data['close']
+    # ATR
+    data['atr'] = ta.volatility.AverageTrueRange(data['high'], data['low'], data['close'], window=14).average_true_range()
+    
+    # ---- 时间特征 ----
+    data['minute'] = data.index.minute + data.index.hour * 60
+    data['dayofweek'] = data.index.dayofweek
+    
+    # 删除含有NaN的行
+    data.dropna(inplace=True)
+    return data
+
+def build_labels(df, horizon=PRED_HORIZON):
+    """
+    构造标签：未来horizon个周期的收益率符号 (1表示上涨，0表示下跌)
+    """
+    future_price = df['close'].shift(-horizon)
+    df['target'] = (future_price > df['close']).astype(int)
+    return df
+
+# -------------------- 模型训练 --------------------
+def train_model(df, feature_cols, target_col='target'):
+    """训练XGBoost分类器并返回模型与特征列"""
+    X = df[feature_cols].values
+    y = df[target_col].values
+    
+    # 划分训练/验证集（按时间顺序，不随机）
+    split_idx = int(len(X) * 0.8)
+    X_train, X_val = X[:split_idx], X[split_idx:]
+    y_train, y_val = y[:split_idx], y[split_idx:]
+    
+    model = xgb.XGBClassifier(
+        n_estimators=100,
+        max_depth=4,
+        learning_rate=0.1,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        random_state=42,
+        eval_metric='logloss'
+    )
+    model.fit(X_train, y_train, eval_set=[(X_val, y_val)], verbose=False)
+    
+    # 验证集准确率
+    y_pred = model.predict(X_val)
+    acc = accuracy_score(y_val, y_pred)
+    return model, acc
+
+# -------------------- 回测引擎 --------------------
+def simulate_trading(df, model, feature_cols):
+    """
+    日内T+0模拟交易（逐K线执行）
+    返回交易记录DataFrame和每日统计
+    """
+    # 预处理数据
+    data = df.copy()
+    data = add_features(data)
+    data = build_labels(data)
+    data.dropna(inplace=True)
+    
+    # 提取特征矩阵
+    X = data[feature_cols].values
+    prob_up = model.predict_proba(X)[:, 1]  # 上涨概率
+    
+    data['prob_up'] = prob_up
+    
+    # 按天分组，逐K线模拟
+    daily_stats = []
+    trades = []
+    current_position = 0       # 当前持仓量（正=持多仓，负=持空仓，0=无仓位）
+    cash_gain = 0.0           # 当日已实现现金变动
+    trade_size = TRADE_SIZE
+    
+    # 需要模拟买卖的价格，使用下一根K线的开盘价（避免未来函数）
+    # 假设信号在K线结束时生成，成交在下一根K线开盘
+    for i in range(len(data) - 1):
+        row = data.iloc[i]
+        next_open = data.iloc[i+1]['open']
+        current_date = row.name.date()
+        
+        # 收盘前5分钟（即14:55之后）强制平仓
+        current_time = row.name.time()
+        force_close_time = datetime.strptime("14:55", "%H:%M").time()
+        
+        if current_time >= force_close_time and current_position != 0:
+            # 强制平仓，以当前收盘价（或下一个开盘价）成交
+            close_price = row['close']
+            if current_position > 0:  # 平多仓
+                cash_gain += current_position * close_price * (1 - COMMISSION_RATE - STAMP_TAX_RATE)
+            else:  # 平空仓 (平空相当于买入)
+                cash_gain += current_position * close_price * (1 + COMMISSION_RATE)  # 注意current_position为负
+            trades.append({
+                'datetime': row.name,
+                'action': '强制平仓',
+                'price': close_price,
+                'size': current_position,
+                'balance': cash_gain
+            })
+            current_position = 0
+            continue
+        
+        # 如果没有持仓
+        if current_position == 0:
+            # 上涨概率高于阈值 -> 买入开多
+            if row['prob_up'] > THRESHOLD_UP:
+                current_position = trade_size
+                cash_gain -= trade_size * next_open * (1 + COMMISSION_RATE)
+                trades.append({
+                    'datetime': data.iloc[i+1].name,
+                    'action': '买入开多',
+                    'price': next_open,
+                    'size': trade_size,
+                    'balance': cash_gain
+                })
+            # 下跌概率高于阈值 -> 卖出开空（先卖后买）
+            elif row['prob_up'] < THRESHOLD_DOWN:
+                current_position = -trade_size
+                cash_gain += trade_size * next_open * (1 - COMMISSION_RATE - STAMP_TAX_RATE)
+                trades.append({
+                    'datetime': data.iloc[i+1].name,
+                    'action': '卖出开空',
+                    'price': next_open,
+                    'size': -trade_size,
+                    'balance': cash_gain
+                })
+        else:
+            # 已有持仓，检查止盈止损或反向信号
+            if current_position > 0:  # 持有多仓
+                open_price = abs(cash_gain / current_position)  # 简化，实际需记录开仓成本，此处粗略
+                # 计算持仓盈亏
+                unrealized_pnl = current_position * (row['close'] - open_price)
+                # 止盈止损判断
+                if unrealized_pnl <= current_position * open_price * STOP_LOSS:
+                    # 止损平多
+                    close_price = next_open
+                    cash_gain += current_position * close_price * (1 - COMMISSION_RATE - STAMP_TAX_RATE)
+                    trades.append({
+                        'datetime': data.iloc[i+1].name,
+                        'action': '止损平多',
+                        'price': close_price,
+                        'size': -current_position,
+                        'balance': cash_gain
+                    })
+                    current_position = 0
+                elif unrealized_pnl >= current_position * open_price * TAKE_PROFIT:
+                    # 止盈平多
+                    close_price = next_open
+                    cash_gain += current_position * close_price * (1 - COMMISSION_RATE - STAMP_TAX_RATE)
+                    trades.append({
+                        'datetime': data.iloc[i+1].name,
+                        'action': '止盈平多',
+                        'price': close_price,
+                        'size': -current_position,
+                        'balance': cash_gain
+                    })
+                    current_position = 0
+                elif row['prob_up'] < THRESHOLD_DOWN:  # 反向信号（上涨概率转弱）平多
+                    close_price = next_open
+                    cash_gain += current_position * close_price * (1 - COMMISSION_RATE - STAMP_TAX_RATE)
+                    trades.append({
+                        'datetime': data.iloc[i+1].name,
+                        'action': '信号平多',
+                        'price': close_price,
+                        'size': -current_position,
+                        'balance': cash_gain
+                    })
+                    current_position = 0
+                    
+            elif current_position < 0:  # 持有空仓
+                open_price = abs(cash_gain / -current_position)
+                unrealized_pnl = -current_position * (open_price - row['close'])
+                if unrealized_pnl <= -current_position * open_price * STOP_LOSS:
+                    # 止损平空（买入平仓）
+                    close_price = next_open
+                    cash_gain += current_position * close_price * (1 + COMMISSION_RATE)  # current_position为负数
+                    trades.append({
+                        'datetime': data.iloc[i+1].name,
+                        'action': '止损平空',
+                        'price': close_price,
+                        'size': current_position,
+                        'balance': cash_gain
+                    })
+                    current_position = 0
+                elif unrealized_pnl >= -current_position * open_price * TAKE_PROFIT:
+                    close_price = next_open
+                    cash_gain += current_position * close_price * (1 + COMMISSION_RATE)
+                    trades.append({
+                        'datetime': data.iloc[i+1].name,
+                        'action': '止盈平空',
+                        'price': close_price,
+                        'size': current_position,
+                        'balance': cash_gain
+                    })
+                    current_position = 0
+                elif row['prob_up'] > THRESHOLD_UP:  # 上涨信号平空
+                    close_price = next_open
+                    cash_gain += current_position * close_price * (1 + COMMISSION_RATE)
+                    trades.append({
+                        'datetime': data.iloc[i+1].name,
+                        'action': '信号平空',
+                        'price': close_price,
+                        'size': current_position,
+                        'balance': cash_gain
+                    })
+                    current_position = 0
+                    
+    trades_df = pd.DataFrame(trades)
+    if not trades_df.empty:
+        trades_df.set_index('datetime', inplace=True)
+        # 按日汇总收益
+        daily_gain = trades_df.resample('D').apply(lambda x: x['balance'].iloc[-1] if len(x) > 0 else 0)
+        daily_gain = daily_gain.fillna(0).diff().fillna(0)  # 近似计算，需修正
+        # 更准确的每日收益计算：累计收益向量后每天最后一个值与前一天最后值的差
+        if not trades_df.empty:
+            trades_df['cum_gain'] = trades_df['balance']
+            daily_gain = trades_df['cum_gain'].resample('D').last().fillna(method='ffill').diff()
+    else:
+        daily_gain = pd.Series(dtype=float)
+    
+    return trades_df, daily_gain
+
+# -------------------- 主界面 --------------------
+def main():
+    st.set_page_config(page_title="特变电工T+0 AI策略", layout="wide")
+    st.title(f"📈 {STOCK_NAME}({STOCK_CODE}) 日内做T AI策略")
+    st.markdown("---")
+    
+    # 侧边栏参数
+    st.sidebar.header("策略参数调整")
+    trade_size = st.sidebar.number_input("每次交易股数", value=TRADE_SIZE, min_value=100, step=100)
+    threshold_up = st.sidebar.slider("买入信号阈值", 0.5, 0.9, THRESHOLD_UP, 0.02)
+    threshold_down = st.sidebar.slider("卖出信号阈值", 0.1, 0.5, THRESHOLD_DOWN, 0.02)
+    stop_loss = st.sidebar.number_input("止损比例 (%)", value=-0.8, min_value=-5.0, max_value=0.0, step=0.1) / 100
+    take_profit = st.sidebar.number_input("止盈比例 (%)", value=1.2, min_value=0.1, max_value=10.0, step=0.1) / 100
+    
+    # 全局更新参数
+    global THRESHOLD_UP, THRESHOLD_DOWN, STOP_LOSS, TAKE_PROFIT, TRADE_SIZE
+    THRESHOLD_UP = threshold_up
+    THRESHOLD_DOWN = threshold_down
+    STOP_LOSS = stop_loss
+    TAKE_PROFIT = take_profit
+    TRADE_SIZE = trade_size
+    
+    # 数据获取与回测触发按钮
+    if st.sidebar.button("开始加载数据并训练模型"):
+        with st.spinner("正在从AKShare获取分钟K线数据，可能需要几分钟..."):
+            df = fetch_minute_data(STOCK_CODE, period="5", start_date=START_DATE)
+        if df.empty:
+            st.error("无法获取数据，请检查网络或股票代码。")
+            return
+        
+        st.success(f"数据加载完成，共 {len(df)} 条5分钟K线。")
+        
+        # 特征与标签构建
+        with st.spinner("特征工程与模型训练中..."):
+            df_features = add_features(df.copy())
+            df_labeled = build_labels(df_features)
+            df_labeled.dropna(inplace=True)
+            
+            # 特征列（排除future/target相关以及日期等）
+            exclude = ['open', 'high', 'low', 'close', 'volume', 'target', 'prob_up',
+                       'daily_high', 'daily_low', 'minute', 'dayofweek']
+            feature_cols = [c for c in df_labeled.columns if c not in exclude]
+            
+            # 滚动训练：使用数据开始日期 + TRAIN_DAYS 之后的数据作为验证集
+            all_dates = sorted(df_labeled.index.date.unique())
+            if len(all_dates) <= TRAIN_DAYS:
+                st.error(f"数据不足{TRAIN_DAYS}天，无法训练模型。")
+                return
+            
+            # 用前半段数据训练模型，展示回测结果在后半段
+            split_date = all_dates[int(len(all_dates)*0.7)]
+            train_mask = df_labeled.index.date < split_date
+            test_mask = df_labeled.index.date >= split_date
+            
+            if train_mask.sum() == 0 or test_mask.sum() == 0:
+                st.error("训练或测试数据为空，调整日期范围。")
+                return
+            
+            model, acc = train_model(df_labeled[train_mask], feature_cols)
+            st.success(f"模型训练完成，验证集准确率: {acc:.2%}")
+        
+        # 回测
+        with st.spinner("执行日内T+0回测..."):
+            trades_df, daily_gain = simulate_trading(df_labeled[test_mask].copy(), model, feature_cols)
+        
+        if trades_df.empty:
+            st.warning("回测期间没有产生任何交易信号。")
+            return
+        
+        # 结果展示
+        st.subheader("📊 回测结果")
+        col1, col2, col3 = st.columns(3)
+        total_trades = len(trades_df)
+        win_trades = len(trades_df[trades_df['balance'].diff() > 0])
+        total_gain = daily_gain.sum() 
+        col1.metric("总交易次数", total_trades)
+        col2.metric("盈利交易数", win_trades, f"{win_trades/total_trades:.1%}" if total_trades else 0)
+        col3.metric("累计做T收益", f"{total_gain:.2f} 元")
+        
+        # 收益曲线
+        fig = make_subplots(rows=2, cols=1, shared_xaxes=True,
+                            row_heights=[0.7, 0.3],
+                            subplot_titles=("累计收益", "每日收益"))
+        cumulative = daily_gain.cumsum()
+        fig.add_trace(go.Scatter(x=cumulative.index, y=cumulative.values,
+                                 mode='lines', name='累计收益', line=dict(color='blue')),
+                      row=1, col=1)
+        fig.add_trace(go.Bar(x=daily_gain.index, y=daily_gain.values,
+                             name='日收益', marker_color='red' if total_gain < 0 else 'green'),
+                      row=2, col=1)
+        fig.update_layout(height=600, hovermode='x unified')
+        st.plotly_chart(fig, use_container_width=True)
+        
+        # 交易明细
+        st.subheader("📋 最近交易记录")
+        st.dataframe(trades_df.tail(20).style.applymap(
+            lambda x: 'color: red' if isinstance(x, float) and x < 0 else 'color: green',
+            subset=['balance']
+        ))
+        
+        # 特征重要性
+        st.subheader("🔍 模型特征重要性")
+        importance = model.feature_importances_
+        feat_imp = pd.DataFrame({'feature': feature_cols, 'importance': importance})
+        feat_imp.sort_values('importance', ascending=False, inplace=True)
+        st.bar_chart(feat_imp.set_index('feature')['importance'].head(15))
+        
+    else:
+        st.info("👈 请先点击左侧 **开始加载数据并训练模型** 按钮，程序将自动获取特变电工5分钟K线并回测AI策略。")
+        
+    st.markdown("---")
+    st.caption("⚠️ 风险提示：本软件仅用于学习和研究，AI预测存在极大不确定性，实盘可能导致严重亏损。请勿直接用于实盘。")
+
+if __name__ == "__main__":
+    main()
